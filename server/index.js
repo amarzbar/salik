@@ -2,6 +2,7 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const store = require('./store');
+const { spliceMp3 } = require('./mp3splice');
 const push = require('./push');
 const scheduler = require('./scheduler');
 
@@ -100,26 +101,63 @@ const AUDIO_SOURCES = {
   mashishiyyah: 'https://shaykhfaisal.com/wp-content/uploads/2021/01/AL-SALAT-AL-MASHISHIYYAH-03.mp3',
 };
 const AUDIO_DIR = path.join(store.DATA_DIR, 'audio');
-const audioDownloads = new Map(); // id -> in-flight download, so parallel requests share one fetch
+
+// Recordings built on the server from a downloaded source, by splicing its frames (no
+// re-encoding; see mp3splice.js), so derived audio never has to live in the repo.
+// Salatut Ta'ziyah is recited 11 times, but the source recording has the opening
+// (ta'awwudh + basmala) and only 3 repetitions. Boundaries were found by transcribing the
+// recording (Whisper, with timestamps) and taking the quietest point of the pause before each
+// "Allāhumma ṣalli…": 7.29 s, 47.15 s, 88.72 s. The result is the opening, the 1st
+// repetition, the 2nd ×9, then the 3rd (it carries the recording's closing cadence) = 11,
+// 7:41 long. Verified: 11 starts and 11 endings when transcribed, no decode errors, and
+// every join sits in silence.
+const TAZIYAH_CUTS = [7.29, 47.15, 88.72];
+const DERIVED_AUDIO = {
+  salat_taziyyah_x11: {
+    from: 'salat_taziyyah',
+    segments: [
+      [0, TAZIYAH_CUTS[0]],
+      [TAZIYAH_CUTS[0], TAZIYAH_CUTS[1]],
+      ...Array(9).fill([TAZIYAH_CUTS[1], TAZIYAH_CUTS[2]]),
+      [TAZIYAH_CUTS[2], null],
+    ],
+  },
+};
+const audioJobs = new Map(); // id -> in-flight download/build, so parallel requests share one
+
+function writeAtomic(file, buf) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.part`;
+  fs.writeFileSync(tmp, buf);
+  fs.renameSync(tmp, file); // never serve a half-written file
+}
+
+// Make sure the recording is on disk (download it, or build it from its source); return its path.
+function ensureAudio(id) {
+  const file = path.join(AUDIO_DIR, `${id}.mp3`);
+  if (fs.existsSync(file)) return Promise.resolve(file);
+  if (!audioJobs.has(id)) {
+    audioJobs.set(id, (async () => {
+      const derived = DERIVED_AUDIO[id];
+      if (derived) {
+        const src = await ensureAudio(derived.from);
+        writeAtomic(file, spliceMp3(fs.readFileSync(src), derived.segments));
+      } else {
+        const r = await fetch(AUDIO_SOURCES[id]);
+        if (!r.ok) throw new Error(`source returned ${r.status}`);
+        writeAtomic(file, Buffer.from(await r.arrayBuffer()));
+      }
+      return file;
+    })().finally(() => audioJobs.delete(id)));
+  }
+  return audioJobs.get(id);
+}
 
 app.get('/api/audio/:id.mp3', async (req, res) => {
-  const src = AUDIO_SOURCES[req.params.id];
-  if (!src) return res.status(404).end();
-  const file = path.join(AUDIO_DIR, `${req.params.id}.mp3`);
+  const id = req.params.id;
+  if (!AUDIO_SOURCES[id] && !DERIVED_AUDIO[id]) return res.status(404).end();
   try {
-    if (!fs.existsSync(file)) {
-      if (!audioDownloads.has(req.params.id)) {
-        audioDownloads.set(req.params.id, (async () => {
-          const r = await fetch(src);
-          if (!r.ok) throw new Error(`source returned ${r.status}`);
-          fs.mkdirSync(AUDIO_DIR, { recursive: true });
-          const tmp = `${file}.part`;
-          fs.writeFileSync(tmp, Buffer.from(await r.arrayBuffer()));
-          fs.renameSync(tmp, file); // atomic: never serve a half-written file
-        })().finally(() => audioDownloads.delete(req.params.id)));
-      }
-      await audioDownloads.get(req.params.id);
-    }
+    const file = await ensureAudio(id);
     res.set('Cache-Control', 'public, max-age=31536000, immutable');
     res.type('audio/mpeg').sendFile(file);
   } catch (err) {

@@ -22,7 +22,7 @@ export interface DhikrText {
 
 export const DHIKR_TEXTS: DhikrText[] = [
   { id: 'wirdul_aam',     title: "Al-Wirdul 'Aam",        titleAr: 'الوِرد العام',          audio: `/api/audio/wirdul_aam.mp3` },
-  { id: 'salat_taziyyah', title: 'Al-Salāt Al-Tāziyyah',  titleAr: 'الصلاة التازية',        audio: `/api/audio/salat_taziyyah.mp3` },
+  { id: 'salat_taziyyah', title: 'Al-Salāt Al-Tāziyyah',  titleAr: 'الصلاة التازية',        audio: `/api/audio/salat_taziyyah_x11.mp3` },
   { id: 'hasbunallah',    title: 'HasbunAllāh',           titleAr: 'حسبنا الله',            audio: `/api/audio/hasbunallah.mp3` },
   { id: 'hizbul_bahr',    title: 'Hizbul Bahr',           titleAr: 'حِزب البحر',            audio: `/api/audio/hizbul_bahr.mp3` },
   { id: 'latifiyyah',     title: 'Al-Latīfiyyah',         titleAr: 'اللطيفية',              audio: `/api/audio/latifiyyah.mp3` },
