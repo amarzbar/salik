@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
+import { merge3, mergeServerWins } from './sync';
 import { calcPrayerTimes, resolveLocation, type AsrMethod, type AngleMethodId } from '../utils/prayerTimes';
 import type { HeatScheme } from '../utils/dayScore';
 
@@ -304,22 +305,103 @@ function getState(): AppState { return _state; }
 // ─── Backend sync (best-effort; local write always wins immediately) ─────────
 // This app is local-first: every write lands in localStorage synchronously so
 // the UI never blocks on the network. The full state is then mirrored to the
-// server in the background — on load (server -> local merge) and after every
-// change (debounced local -> server push). If the network is unavailable the
-// push silently fails and is retried on the next change, so nothing is lost.
+// server in the background — on load (server -> local) and after every change
+// (debounced local -> server push).
+//
+// Each device also keeps the server state it last synced with (the "base").
+// A push carries the base's updatedAt, and the server refuses it (409) if
+// another device has written since. Whenever both sides have changed, they are
+// merged against the base (see ./sync.ts) instead of one replacing the other.
+// No push happens until the first sync has finished, so a write made while
+// the app starts (e.g. the time-zone backfill in App.tsx) can no longer make
+// old local data look newer than the server and overwrite it.
+
+const LOCAL_KEY = 'murid';
+const BASE_KEY = 'murid-sync-base';
+
+interface SyncBase { updatedAt: number; state: AppState }
+
+function loadBase(): SyncBase | null {
+  try {
+    // A base without local data (storage cleared) would read as "this device
+    // deleted everything" in a merge, so drop it.
+    if (!localStorage.getItem(LOCAL_KEY)) { localStorage.removeItem(BASE_KEY); return null; }
+    const raw = localStorage.getItem(BASE_KEY);
+    if (raw) return JSON.parse(raw) as SyncBase;
+  } catch { /* ignore */ }
+  return null;
+}
+
+let _base: SyncBase | null = typeof window !== 'undefined' ? loadBase() : null;
+let _booted = false;   // first sync finished (or failed); pushes wait for it
+let _inFlight = false; // one push at a time, so each carries the right base
+let _dirty = false;    // a change came in while a push was in flight
+
+function saveLocal(): void {
+  try { localStorage.setItem(LOCAL_KEY, JSON.stringify(_state)); } catch { /* ignore */ }
+}
+
+function setBase(state: AppState): void {
+  _base = { updatedAt: typeof state.updatedAt === 'number' ? state.updatedAt : 0, state };
+  try { localStorage.setItem(BASE_KEY, JSON.stringify(_base)); } catch { /* ignore */ }
+}
+
+function withoutMeta(s: AppState): Omit<AppState, 'updatedAt'> {
+  const { updatedAt: _ignored, ...rest } = s;
+  return rest;
+}
+
+function localChanged(): boolean {
+  return _base ? _state.updatedAt !== _base.updatedAt : _state.updatedAt > 0;
+}
+
+// Bring this device in line with a server copy. Adopts it when this device
+// has nothing unsynced, otherwise merges the two. Afterwards local differs
+// from the base (and needs a push) only if the merge kept local changes.
+function reconcile(server: AppState): void {
+  const serverAt = typeof server.updatedAt === 'number' ? server.updatedAt : 0;
+  if (_base && serverAt === _base.updatedAt) return; // server hasn't moved
+  if (!localChanged()) {
+    _state = deepMerge(DEFAULTS, server) as AppState;
+  } else {
+    const merged = _base
+      ? merge3(withoutMeta(_base.state), withoutMeta(_state), withoutMeta(server))
+      : mergeServerWins(withoutMeta(_state), withoutMeta(server));
+    _state = { ...(deepMerge(DEFAULTS, merged) as AppState), updatedAt: Date.now() };
+  }
+  setBase(server);
+  saveLocal();
+  _listeners.forEach(cb => cb());
+}
 
 let _pushTimer: ReturnType<typeof setTimeout> | null = null;
 
-function pushNow(): void {
-  // keepalive lets this survive the page being torn down mid-request (e.g.
-  // the tab backgrounding right after a tap) — a plain fetch would otherwise
-  // get cancelled and the write would silently never reach the server.
-  fetch('/api/state', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ state: _state }),
-    keepalive: true,
-  }).catch(() => { /* offline — will retry on next local change */ });
+async function pushNow(): Promise<void> {
+  if (!_booted || !localChanged()) return;
+  if (_inFlight) { _dirty = true; return; }
+  _inFlight = true;
+  const sent = _state;
+  try {
+    // keepalive lets this survive the page being torn down mid-request (e.g.
+    // the tab backgrounding right after a tap). If it is lost anyway, the
+    // change stays local and goes up on the next launch's sync.
+    const res = await fetch('/api/state', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state: sent, base: _base ? _base.updatedAt : null }),
+      keepalive: true,
+    });
+    if (res.ok) {
+      setBase(sent);
+    } else if (res.status === 409) {
+      const { state } = await res.json();
+      if (state) { reconcile(state); _dirty = true; }
+    }
+  } catch { /* offline — will retry on next local change or launch */ }
+  finally {
+    _inFlight = false;
+    if (_dirty) { _dirty = false; pushNow(); }
+  }
 }
 
 function schedulePush(): void {
@@ -330,9 +412,7 @@ function schedulePush(): void {
 
 // Flush any pending debounced write immediately when the app is about to be
 // backgrounded/suspended — otherwise an in-flight 800ms timer can get killed
-// by iOS before it fires, silently dropping the write (see syncFromServer's
-// recency check below for why a dropped write used to also get overwritten
-// by stale server data on next launch).
+// by iOS before it fires.
 function flushPending(): void {
   if (_pushTimer) {
     clearTimeout(_pushTimer);
@@ -350,27 +430,15 @@ if (typeof window !== 'undefined') {
 
 async function syncFromServer(): Promise<void> {
   try {
-    const res = await fetch('/api/state');
+    const res = await fetch('/api/state', { cache: 'no-store' });
     if (!res.ok) return;
     const { state } = await res.json();
-    if (!state) return;
-
-    // Recency check, not "server always wins": if this device has local
-    // writes newer than what the server has (e.g. a previous push never
-    // completed before the tab was backgrounded/killed), adopting the
-    // server's older blob would silently discard those writes — which is
-    // exactly the "tap a prayer and everything else reverts" bug. Only
-    // adopt the server copy when it's actually newer; otherwise push local
-    // up so the server catches up instead.
-    const serverUpdatedAt = typeof state.updatedAt === 'number' ? state.updatedAt : 0;
-    if (serverUpdatedAt > _state.updatedAt) {
-      _state = deepMerge(DEFAULTS, state) as AppState;
-      try { localStorage.setItem('murid', JSON.stringify(_state)); } catch { /* ignore */ }
-      _listeners.forEach(cb => cb());
-    } else if (_state.updatedAt > 0) {
-      pushNow(); // local is newer (or equal) — make sure the server has it too
-    }
+    if (state) reconcile(state);
   } catch { /* offline on boot — keep local cache, next change will sync up */ }
+  finally {
+    _booted = true;
+    pushNow(); // no-op unless this device has changes the server lacks
+  }
 }
 
 if (typeof window !== 'undefined') {
@@ -379,9 +447,18 @@ if (typeof window !== 'undefined') {
 
 function setState(fn: (s: AppState) => AppState): void {
   _state = { ...fn(_state), updatedAt: Date.now() };
-  try { localStorage.setItem('murid', JSON.stringify(_state)); } catch { /* ignore */ }
+  saveLocal();
   _listeners.forEach(cb => cb());
   schedulePush();
+}
+
+// Clears this device's copy and its sync base. The next launch then takes
+// everything from the server again; nothing on the server is deleted.
+export function clearLocalData(): void {
+  try {
+    localStorage.removeItem(LOCAL_KEY);
+    localStorage.removeItem(BASE_KEY);
+  } catch { /* ignore */ }
 }
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────

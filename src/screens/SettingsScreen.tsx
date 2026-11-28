@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { CITIES, ANGLE_METHODS, ASR_METHODS, requestGeolocation, type AngleMethodId, type AsrMethod } from '../utils/prayerTimes';
-import { useAppStore, THEMES, type Theme } from '../store';
+import { useAppStore, THEMES, clearLocalData, type Theme } from '../store';
 import { subscribeToPush, unsubscribeFromPush } from '../push';
 import type { IconType } from 'react-icons';
 import { LuBell, LuPalette, LuMapPin, LuInfo, LuSunMoon, LuSun, LuMoon } from 'react-icons/lu';
@@ -453,7 +453,7 @@ export default function SettingsScreen({ onBack }: Props) {
                     <button
                       onClick={() => {
                         if (confirm('This will clear all your prayer, dhikr, salawat, and journal data. Are you sure?')) {
-                          localStorage.removeItem('murid');
+                          clearLocalData();
                           window.location.reload();
                         }
                       }}

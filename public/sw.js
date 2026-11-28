@@ -1,4 +1,4 @@
-const CACHE = 'murid-v18'; // bumped: dhikr texts & recitations saved on the device (utils/offline)
+const CACHE = 'murid-v19'; // bumped: /api/state is never served from the cache
 const PRECACHE = ['/', '/index.html', '/manifest.json', '/icon-512.png'];
 
 // Also precache the app's own hashed bundle (the JS/CSS index.html points at). The very first
@@ -41,8 +41,10 @@ self.addEventListener('activate', e => {
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET') return;
   // Recitations are fetched in byte ranges (206), which this cache can't store; the page saves
-  // full copies itself (utils/offline), so leave audio to the network/page.
-  if (new URL(e.request.url).pathname.startsWith('/api/audio/')) return;
+  // full copies itself (utils/offline), so leave audio to the network/page. /api/state is live
+  // data: a cached copy would hand the app an old server state on launch and undo sync.
+  const path = new URL(e.request.url).pathname;
+  if (path.startsWith('/api/audio/') || path === '/api/state') return;
   e.respondWith(
     caches.match(e.request).then(cached => {
       const network = fetch(e.request).then(res => {

@@ -18,10 +18,20 @@ app.get('/api/state', (req, res) => {
   res.json({ state });
 });
 
+// A push names the server version it was based on (`base`, the updatedAt of
+// the copy the device last synced with). If another device has written since,
+// the push is refused with the current state so the device can merge and try
+// again, instead of overwriting newer data. Pushes without a base (app builds
+// from before this check) are refused too once the server has data.
 app.put('/api/state', (req, res) => {
-  const { state } = req.body || {};
+  const { state, base } = req.body || {};
   if (!state || typeof state !== 'object') {
     return res.status(400).json({ error: 'missing state' });
+  }
+  const current = store.getState();
+  if (current) {
+    const currentAt = typeof current.updatedAt === 'number' ? current.updatedAt : 0;
+    if (base !== currentAt) return res.status(409).json({ state: current });
   }
   store.setState(state);
   res.json({ ok: true });
